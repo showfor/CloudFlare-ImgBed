@@ -73,6 +73,7 @@ describe('file expiry', () => {
     describe('user configuration', () => {
         async function userConfig(fileExpiry) {
             const route = await loadFunction('functions/api/userConfig.js', {
+                checkDatabaseConfig: () => ({ usingKV: true }),
                 fetchPageConfig: async () => ({ config: [] }),
                 fetchUploadConfig: async () => ({ fileExpiry }),
             });
@@ -130,7 +131,7 @@ describe('file expiry', () => {
                 fetchPageConfig: async () => ({ config: [] }),
                 fetchUploadConfig: async () => ({ huggingface: { channels: [{ name: 'hf', token: 't', repo: 'owner/repo' }] } }),
                 getDatabase: () => memoryDatabase(),
-                moderateContent: async () => 'None', endUpload: async () => {}, getUploadIp: () => '', getIPAddress: async () => '',
+                getUploadIp: () => null, isBlockedUploadIp: async () => false,
                 sanitizeUploadFolder: value => value,
                 createResponse: (body, init) => new Response(body, init),
                 checkUploadFormat: (await loadFunction('functions/upload/uploadTools.js')).checkUploadFormat,

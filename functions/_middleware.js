@@ -1,3 +1,4 @@
+import { injectAssetCdnHtml } from './utils/assetCdn.js';
 import { withProjectHeaders } from './utils/projectHeaders.js';
 
 // 自定义适配器通过请求上下文声明平台；Pages 使用原生 Functions 入口。
@@ -5,7 +6,9 @@ import { withProjectHeaders } from './utils/projectHeaders.js';
 export async function onRequest(context) {
     const runtime = context.data.serverRuntime;
     context.env.SERVER_RUNTIME = runtime === 'node' || runtime === 'worker' ? runtime : 'pages';
-    const response = withProjectHeaders(await context.next());
+    const rawResponse = await context.next();
+    const injected = !runtime ? await injectAssetCdnHtml(context, rawResponse) : rawResponse;
+    const response = withProjectHeaders(injected);
     const contentType = response?.headers?.get?.('content-type') || '';
 
     if (contentType.includes('text/html') && typeof HTMLRewriter !== 'undefined') {

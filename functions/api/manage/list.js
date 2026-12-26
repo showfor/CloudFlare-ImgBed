@@ -2,7 +2,8 @@ import {
     readIndex, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
-import { getDatabase } from '../../utils/databaseAdapter.js';
+import { checkDatabaseConfig, getDatabase } from '../../utils/databaseAdapter.js';
+import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
 
@@ -17,6 +18,11 @@ const corsHeaders = {
 export async function onRequest(context) {
     const { request, waitUntil } = context;
     const url = new URL(request.url);
+    const operation = getListOperation(url);
+    if (!operation) {
+        return new Response('Unknown list action', { status: 400, headers: corsHeaders });
+    }
+    const { action } = operation;
 
     // 管理端打开文件列表时顺带清理一批到期文件（Pages 没有定时任务，依靠它和手动清理）
     maybeCleanupExpiredFiles(context);
@@ -27,21 +33,15 @@ export async function onRequest(context) {
     let sum = url.searchParams.get('sum') === 'true';
     let recursive = url.searchParams.get('recursive') === 'true';
     let dir = url.searchParams.get('dir') || '';
-    let search = url.searchParams.get('search') || '';
+    const search = (url.searchParams.get('search') || '').trim();
     let channel = url.searchParams.get('channel') || '';
     let listType = url.searchParams.get('listType') || '';
     let accessStatus = url.searchParams.get('accessStatus') || '';
-    let action = url.searchParams.get('action') || '';
     let includeTags = url.searchParams.get('includeTags') || '';
     let excludeTags = url.searchParams.get('excludeTags') || '';
     let label = url.searchParams.get('label') || '';
     let fileType = url.searchParams.get('fileType') || '';
     let channelName = url.searchParams.get('channelName') || '';
-
-    // 处理搜索关键字
-    if (search) {
-        search = decodeURIComponent(search).trim();
-    }
 
     // 处理标签参数
     const includeTagsArray = includeTags ? includeTags.split(',').map(t => t.trim()).filter(t => t) : [];
@@ -90,9 +90,10 @@ export async function onRequest(context) {
 
         // 特殊操作：清除所有原子操作
         if (action === 'delete-operations') {
-            waitUntil(deleteAllOperations(context));
-
-            return new Response('All operations deleted asynchronously', {
+            const result = await deleteAllOperations(context);
+            const message = result.more ? 'More operations remain. Repeat the request to continue.' : 'All operations deleted';
+            return new Response(message, {
+                status: result.more ? 202 : 200,
                 headers: { "Content-Type": "text/plain", ...corsHeaders }
             });
         }
@@ -114,36 +115,14 @@ export async function onRequest(context) {
                 startDate: url.searchParams.get('trendStartDate'),
                 endDate: url.searchParams.get('trendEndDate')
             });
-            return new Response(JSON.stringify(info), {
+            const databaseType = checkDatabaseConfig(context.env).usingD1 ? 'd1' : 'kv';
+            return new Response(JSON.stringify({ ...info, databaseType }), {
+                status: info.success ? 200 : 503,
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
         }
 
-        // 普通查询：只返回总数
-        if (count === -1 && sum) {
-            const result = await readIndex(context, {
-                search,
-                directory: dir,
-                channel: channelArray,
-                listType: listTypeArray,
-                accessStatus: accessStatusArray,
-                label: labelArray,
-                fileType: fileTypeArray,
-                channelName: channelNameArray,
-                includeTags: includeTagsArray,
-                excludeTags: excludeTagsArray,
-                countOnly: true
-            });
-
-            return new Response(JSON.stringify({
-                sum: result.totalCount,
-                indexLastUpdated: result.indexLastUpdated
-            }), {
-                headers: { "Content-Type": "application/json", ...corsHeaders }
-            });
-        }
-
-        // 普通查询：返回数据
+        const countOnly = count === -1 && sum;
         const result = await readIndex(context, {
             search,
             directory: dir,
@@ -158,21 +137,20 @@ export async function onRequest(context) {
             includeTags: includeTagsArray,
             excludeTags: excludeTagsArray,
             includeSubdirFiles: recursive,
+            countOnly,
+            fallbackToDatabase: true,
         });
 
-        // 索引读取失败，直接从 KV 中获取所有文件记录
         if (!result.success) {
-            const dbRecords = await getAllFileRecords(context.env, dir);
-
+            return new Response(JSON.stringify({ error: 'File list unavailable' }), {
+                status: 503,
+                headers: { "Content-Type": "application/json", ...corsHeaders }
+            });
+        }
+        if (countOnly) {
             return new Response(JSON.stringify({
-                files: dbRecords.files,
-                directories: dbRecords.directories,
-                totalCount: dbRecords.totalCount,
-                directFileCount: dbRecords.directFileCount,
-                directFolderCount: dbRecords.directFolderCount,
-                returnedCount: dbRecords.returnedCount,
-                indexLastUpdated: Date.now(),
-                isIndexedResponse: false // 标记这是来自 KV 的响应
+                sum: result.totalCount,
+                indexLastUpdated: result.indexLastUpdated
             }), {
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
@@ -194,7 +172,7 @@ export async function onRequest(context) {
             directFolderCount: result.directFolderCount,
             returnedCount: result.returnedCount,
             indexLastUpdated: result.indexLastUpdated,
-            isIndexedResponse: true // 标记这是来自索引的响应
+            isIndexedResponse: result.isIndexedResponse
         }), {
             headers: { "Content-Type": "application/json", ...corsHeaders }
         });
@@ -208,84 +186,5 @@ export async function onRequest(context) {
             status: 500,
             headers: { "Content-Type": "application/json", ...corsHeaders }
         });
-    }
-}
-
-async function getAllFileRecords(env, dir) {
-    const allRecords = [];
-    let cursor = null;
-
-    try {
-        const db = getDatabase(env);
-        const metadataViewContext = await createMetadataViewContext(db, env);
-
-        while (true) {
-            const response = await db.list({
-                prefix: dir,
-                limit: 1000,
-                cursor: cursor
-            });
-
-            // 检查响应格式
-            if (!response || !response.keys || !Array.isArray(response.keys)) {
-                console.error('Invalid response from database list:', response);
-                break;
-            }
-
-            cursor = response.cursor;
-
-            for (const item of response.keys) {
-                // 跳过管理相关的键
-                if (item.name.startsWith('manage@') || item.name.startsWith('chunk_')) {
-                    continue;
-                }
-
-                // 跳过没有元数据的文件
-                if (!item.metadata || !item.metadata.TimeStamp) {
-                    continue;
-                }
-
-                allRecords.push(await serializeFileRecordForManagement(db, env, item, metadataViewContext));
-            }
-
-            if (!cursor) break;
-
-            // 添加协作点
-            await new Promise(resolve => setTimeout(resolve, 10));
-        }
-
-        // 提取目录信息
-        const directories = new Set();
-        const filteredRecords = [];
-        allRecords.forEach(item => {
-            const subDir = item.name.substring(dir.length);
-            const firstSlashIndex = subDir.indexOf('/');
-            if (firstSlashIndex !== -1) {
-                directories.add(dir + subDir.substring(0, firstSlashIndex));
-            } else {
-                filteredRecords.push(item);
-            }
-        });
-
-        return {
-            files: filteredRecords,
-            directories: Array.from(directories),
-            totalCount: allRecords.length,
-            directFileCount: filteredRecords.length,
-            directFolderCount: directories.size,
-            returnedCount: filteredRecords.length
-        };
-
-    } catch (error) {
-        console.error('Error in getAllFileRecords:', error);
-        return {
-            files: [],
-            directories: [],
-            totalCount: 0,
-            directFileCount: 0,
-            directFolderCount: 0,
-            returnedCount: 0,
-            error: error.message
-        };
     }
 }

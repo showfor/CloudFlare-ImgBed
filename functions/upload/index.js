@@ -2,7 +2,7 @@ import { createS3Client } from '../utils/storage/s3Client.js';
 import { userAuthCheck, UnauthorizedResponse } from "../utils/auth/userAuth";
 import { fetchUploadConfig, fetchSecurityConfig, fetchPageConfig } from "../utils/sysConfig";
 import {
-    createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, resolveFileExt,
+    createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getUploadIpMetadata, resolveFileExt,
     moderateContent, purgeCDNCache, isBlockedUploadIp, buildUniqueFileId, endUpload, getImageDimensions,
     sanitizeUploadFolder
 } from "./uploadTools";
@@ -25,29 +25,24 @@ export async function onRequest(context) {  // Contents of context object
     const url = new URL(request.url);
     context.url = url;
 
-    // 读取各项配置，存入 context
-    const securityConfig = await fetchSecurityConfig(env);
-    const uploadConfig = await fetchUploadConfig(env, context);
-
-    context.securityConfig = securityConfig;
-    context.uploadConfig = uploadConfig;
-
     // 鉴权
     const requiredPermission = 'upload';
     if (!await userAuthCheck(env, url, request, requiredPermission)) {
         return UnauthorizedResponse('Unauthorized');
     }
 
-    // 获得上传IP
-    const uploadIp = getUploadIp(request);
-    // 判断上传ip是否被封禁
-    const isBlockedIp = await isBlockedUploadIp(env, uploadIp);
-    if (isBlockedIp) {
+    // IP 封禁始终生效，不依赖文件是否记录上传 IP。
+    context.uploadIp = getUploadIp(request);
+    if (await isBlockedUploadIp(env, context.uploadIp)) {
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
 
-    // 检查是否为清理请求
+    // 初始化和清理只需要上传配置，无需为它们查询各渠道的已用容量。
     const cleanupRequest = url.searchParams.get('cleanup') === 'true';
+    const initChunked = url.searchParams.get('initChunked') === 'true';
+    context.securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
+    context.uploadConfig = await fetchUploadConfig(env, cleanupRequest || initChunked ? null : context);
+
     if (cleanupRequest) {
         const uploadId = url.searchParams.get('uploadId');
         const totalChunks = parseInt(url.searchParams.get('totalChunks')) || 0;
@@ -55,7 +50,6 @@ export async function onRequest(context) {  // Contents of context object
     }
 
     // 检查是否为初始化分块上传请求
-    const initChunked = url.searchParams.get('initChunked') === 'true';
     if (initChunked) {
         // 分块上传在开始前校验有效期参数，避免传完所有分块才在合并时被拒绝
         const expiry = await resolveUploadExpiry(context);
@@ -96,10 +90,6 @@ async function processFileUpload(context, formdata = null) {
     const urlParamUploadChannel = url.searchParams.get('uploadChannel');
     // 获得指定的渠道名称（可选）
     const urlParamChannelName = url.searchParams.get('channelName');
-
-    // 获取IP地址
-    const uploadIp = getUploadIp(request);
-    const ipAddress = await getIPAddress(context.env, uploadIp, context.securityConfig);
 
     // 获取上传文件夹路径
     let uploadFolder = url.searchParams.get('uploadFolder') || '';
@@ -199,8 +189,7 @@ async function processFileUpload(context, formdata = null) {
         FileType: fileType,
         FileSize: fileSize,
         FileSizeBytes: fileSizeBytes,
-        UploadIP: uploadIp,
-        UploadAddress: ipAddress,
+        ...await getUploadIpMetadata(context.uploadIp, context.securityConfig),
         ListType: "None",
         TimeStamp: time,
         Label: "None",
